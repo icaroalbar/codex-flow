@@ -1,0 +1,635 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CODEX_FLOW_ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+
+log() { printf '%s
+' "$*" >&2; }
+die() { log "ERROR: $*"; exit 1; }
+
+require_cmd() {
+  command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"
+}
+
+load_env() {
+  local env_file="$CODEX_FLOW_ROOT_DIR/.codex-flow/config.env"
+  if [[ -f "$env_file" ]]; then
+    set -a
+    # shellcheck disable=SC1090
+    source "$env_file"
+    set +a
+  fi
+}
+
+repo_name_with_owner() {
+  if [[ -n "${CODEX_FLOW_REPO:-}" ]]; then
+    printf '%s
+' "$CODEX_FLOW_REPO"
+    return 0
+  fi
+  gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null || true
+}
+
+project_owner_login() {
+  if [[ -n "${CODEX_FLOW_PROJECT_OWNER:-}" ]]; then
+    printf '%s
+' "$CODEX_FLOW_PROJECT_OWNER"
+    return 0
+  fi
+  local nwo
+  nwo="$(repo_name_with_owner)"
+  [[ -n "$nwo" ]] && printf '%s
+' "${nwo%%/*}" || true
+}
+
+project_number() {
+  [[ -n "${CODEX_FLOW_PROJECT_NUMBER:-}" ]] && printf '%s
+' "$CODEX_FLOW_PROJECT_NUMBER" || true
+}
+
+base_branch() { printf '%s
+' "${CODEX_FLOW_BASE_BRANCH:-develop}"; }
+main_branch() { printf '%s
+' "${CODEX_FLOW_MAIN_BRANCH:-main}"; }
+status_field_name() { printf '%s
+' "${CODEX_FLOW_STATUS_FIELD_NAME:-Status}"; }
+
+slugify() {
+  local s="$1"
+  s="${s,,}"
+  s="${s//[^a-z0-9]+/-}"
+  s="${s#-}"; s="${s%-}"
+  printf '%s
+' "$s"
+}
+
+ensure_git_repo() {
+  git rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "run inside a git repository"
+}
+
+ensure_clean_worktree() {
+  if [[ -n "$(git status --porcelain)" ]]; then
+    die "working tree is not clean"
+  fi
+}
+
+ensure_gh_auth() {
+  gh auth status >/dev/null 2>&1 || die "gh is not authenticated (run: gh auth login)"
+}
+
+project_status_field_json() {
+  local owner="$1" number="$2" field_name="$3"
+  gh project field-list "$number" --owner "$owner" --format json | python3 - "$field_name" <<'PY'
+import json, sys
+field_name = sys.argv[1]
+raw = json.load(sys.stdin)
+fields = raw.get('fields') if isinstance(raw, dict) else raw
+fields = fields or []
+
+def options_from(field: dict):
+  for k in ('options','singleSelectOptions','settings'):
+    v = field.get(k)
+    if isinstance(v, list):
+      return v
+    if isinstance(v, dict) and isinstance(v.get('options'), list):
+      return v['options']
+  return []
+
+field = next((f for f in fields if f.get('name') == field_name), None)
+if not field:
+  print(json.dumps({'error':'missing_status_field'}))
+  sys.exit(0)
+opts = options_from(field)
+opts2 = [{'name': o.get('name'), 'id': o.get('id')} for o in opts if isinstance(o, dict)]
+print(json.dumps({'field_id': field.get('id'), 'options': opts2}))
+PY
+}
+
+project_ready_items_tsv() {
+  local owner="$1" number="$2" status_field="$3" status_value="$4"
+  gh project item-list "$number" --owner "$owner" --format json --limit 200 | python3 - "$status_field" "$status_value" <<'PY'
+import json, sys
+status_field = sys.argv[1]
+status_value = sys.argv[2]
+raw = json.load(sys.stdin)
+items = raw.get('items') if isinstance(raw, dict) else raw
+items = items or []
+
+# Heuristics to read status and issue payload from gh project item-list output
+
+def iter_field_values(item: dict):
+  fv = item.get('fieldValues')
+  if isinstance(fv, dict):
+    fv = fv.get('nodes') or fv.get('items') or fv.get('fieldValues')
+  if isinstance(fv, list):
+    for v in fv:
+      if isinstance(v, dict):
+        yield v
+
+
+def status_of(item: dict):
+  for v in iter_field_values(item):
+    field = v.get('field') or {}
+    if isinstance(field, dict) and field.get('name') == status_field:
+      for key in ('name','text','value'):
+        if isinstance(v.get(key), str):
+          return v[key]
+      ss = v.get('value')
+      if isinstance(ss, dict) and isinstance(ss.get('name'), str):
+        return ss['name']
+  return None
+
+
+def issue_of(item: dict):
+  content = item.get('content') or {}
+  if isinstance(content, dict) and isinstance(content.get('number'), int):
+    return content
+  for k in ('issue','pullRequest','draftIssue'):
+    v = item.get(k)
+    if isinstance(v, dict) and isinstance(v.get('number'), int):
+      return v
+  return None
+
+for item in items:
+  if not isinstance(item, dict):
+    continue
+  if status_of(item) != status_value:
+    continue
+  issue = issue_of(item)
+  if not issue:
+    continue
+  item_id = item.get('id')
+  number = issue.get('number')
+  title = issue.get('title') or ''
+  url = issue.get('url') or ''
+  if not item_id or not number:
+    continue
+  print(f"{item_id}	{number}	{title}	{url}")
+PY
+}
+
+project_item_set_status() {
+  local project_owner="$1" project_number="$2" project_id="$3" item_id="$4" field_id="$5" option_id="$6"
+
+  if [[ -n "${CODEX_FLOW_DRY_RUN:-}" ]]; then
+    log "DRY_RUN: project item-edit $item_id -> $option_id"
+    return 0
+  fi
+
+  gh project item-edit --id "$item_id" --field-id "$field_id" --project-id "$project_id" --single-select-option-id "$option_id" >/dev/null
+}
+
+issue_comment() {
+  local repo="$1" issue_number="$2" body="$3"
+  if [[ -n "${CODEX_FLOW_DRY_RUN:-}" ]]; then
+    log "DRY_RUN: gh issue comment #$issue_number"
+    return 0
+  fi
+  gh issue comment "$issue_number" -R "$repo" -b "$body" >/dev/null
+}
+
+manager_decide() {
+  local run_dir="$1" issue_number="$2" issue_title="$3" issue_body="$4"
+  local schema="$CODEX_FLOW_ROOT_DIR/.codex-flow/schemas/manager-decision.schema.json"
+  local prompt_file="$CODEX_FLOW_ROOT_DIR/.codex-flow/prompts/manager.md"
+
+  if [[ "${CODEX_FLOW_USE_MANAGER_AGENT:-1}" != "1" ]]; then
+    printf '{"eligible":true,"reasons":["manager_agent_disabled"],"dependencies":[],"warnings":[]}'
+    return 0
+  fi
+
+  require_cmd codex
+
+  local out_file="$run_dir/manager.json"
+  local input
+  input="$(cat "$prompt_file")"
+
+  printf '%s
+
+---
+
+# Issue
+- ID: #%s
+- Title: %s
+
+## Body
+%s
+' "$input" "$issue_number" "$issue_title" "$issue_body"     | codex exec --sandbox read-only --skip-git-repo-check --output-schema "$schema" --output-last-message "$out_file" - >/dev/null
+
+  cat "$out_file"
+}
+
+has_open_pr_linked_to_issue() {
+  local repo="$1" issue_number="$2"
+  local n
+  n="$(gh pr list -R "$repo" --state open --base "$(base_branch)" --search "linked:issue:$issue_number" --json number -q '.[0].number' 2>/dev/null || true)"
+  [[ -n "$n" ]] && return 0
+  return 1
+}
+
+run_one_issue() {
+  local repo="$1" project_owner="$2" project_number="$3" project_id="$4" status_field_id="$5"
+  local pronto_id="$6" em_execucao_id="$7" em_teste_id="$8" erro_id="$9"
+  local item_id="${10}" issue_number="${11}"
+
+  local issue_title issue_body
+  issue_title="$(gh issue view "$issue_number" -R "$repo" --json title -q .title)"
+  issue_body="$(gh issue view "$issue_number" -R "$repo" --json body -q .body)"
+
+  if has_open_pr_linked_to_issue "$repo" "$issue_number"; then
+    log "skip #$issue_number (already has open PR linked)"
+    return 0
+  fi
+
+  local run_id run_dir
+  run_id="$(date -u +%Y%m%dT%H%M%SZ)"
+  run_dir="$CODEX_FLOW_ROOT_DIR/.codex-flow/runs/${issue_number}-${run_id}"
+  mkdir -p "$run_dir"
+
+  issue_comment "$repo" "$issue_number" "## 🤖 Execução automatizada (Manager Agent)
+
+- Início: ${run_id}
+- Issue: #${issue_number}
+- Status: iniciando avaliação
+"
+
+  project_item_set_status "$project_owner" "$project_number" "$project_id" "$item_id" "$status_field_id" "$em_execucao_id"
+
+  local decision eligible
+  decision="$(manager_decide "$run_dir" "$issue_number" "$issue_title" "$issue_body")"
+  printf '%s
+' "$decision" >"$run_dir/manager.json"
+
+  eligible="$(printf '%s' "$decision" | python3 - <<'PY'
+import json, sys
+try:
+  d = json.load(sys.stdin)
+  print('1' if d.get('eligible') else '0')
+except Exception:
+  print('0')
+PY
+)"
+
+  if [[ "$eligible" != "1" ]]; then
+    issue_comment "$repo" "$issue_number" "## ⛔ Execução automatizada bloqueada (Manager Agent)
+
+#### ❌ Motivo
+- Manager Agent marcou como não elegível
+
+#### 🔍 Detalhes técnicos
+- Ver arquivo: .codex-flow/runs/${issue_number}-${run_id}/manager.json
+
+### ⏭️ Próximo passo
+- Ajustar a Issue e mover para Pronto novamente
+"
+    project_item_set_status "$project_owner" "$project_number" "$project_id" "$item_id" "$status_field_id" "$erro_id"
+    return 0
+  fi
+
+  ensure_git_repo
+  ensure_clean_worktree
+
+  local base branch
+  base="$(base_branch)"
+
+  git fetch origin "$base" >/dev/null 2>&1 || true
+  git checkout "$base" >/dev/null 2>&1
+  git pull --ff-only origin "$base" >/dev/null 2>&1 || true
+
+  branch="codex/issue-${issue_number}-$(slugify "$issue_title")"
+  git checkout -B "$branch" >/dev/null 2>&1
+
+  issue_comment "$repo" "$issue_number" "## 🤖 Execução automatizada (Dev Agent)
+
+- Início: ${run_id}
+- Branch: ${branch}
+- Status: desenvolvimento
+"
+
+  require_cmd codex
+
+  local dev_prompt_file="$CODEX_FLOW_ROOT_DIR/.codex-flow/prompts/dev.md"
+  local dev_prompt
+  dev_prompt="$(cat "$dev_prompt_file")"
+
+  printf '%s
+
+---
+
+# Issue
+- ID: #%s
+- Title: %s
+
+## Body
+%s
+
+# Repo
+- Base branch: %s
+- Branch atual: %s
+' "$dev_prompt" "$issue_number" "$issue_title" "$issue_body" "$base" "$branch"     | codex exec --full-auto - >/dev/null
+
+  if [[ "$(git rev-list --count "$base..HEAD")" -eq 0 ]]; then
+    issue_comment "$repo" "$issue_number" "## ⛔ Execução automatizada (Dev Agent)
+
+#### ❌ Motivo
+- Nenhum commit foi criado em ${branch}
+
+#### 🔍 Detalhes técnicos
+- Verifique se o Dev Agent executou commits locais
+
+### ⏭️ Próximo passo
+- Ajustar a Issue e executar ./codex-flow run novamente
+"
+    project_item_set_status "$project_owner" "$project_number" "$project_id" "$item_id" "$status_field_id" "$erro_id"
+    return 0
+  fi
+
+  if [[ -n "${CODEX_FLOW_DRY_RUN:-}" ]]; then
+    log "DRY_RUN: git push -u origin $branch"
+  else
+    git push -u origin "$branch" >/dev/null
+  fi
+
+  local pr_number pr_url
+  if [[ -n "${CODEX_FLOW_DRY_RUN:-}" ]]; then
+    pr_number="0"; pr_url=""
+  else
+    pr_url="$(gh pr create -R "$repo" --base "$base" --head "$branch" --title "${issue_title}" --body "Refs #${issue_number}")"
+    pr_number="$(gh pr view "$pr_url" -R "$repo" --json number -q .number 2>/dev/null || true)"
+  fi
+
+  local files commits
+  files="$(git diff --name-only "$base"...HEAD | sed 's/^/- /' || true)"
+  commits="$(git log --oneline "$base"..HEAD | sed 's/^/- /' || true)"
+
+  issue_comment "$repo" "$issue_number" "## 🤖 Execução automatizada (Dev Agent)
+
+### 📌 Issue
+- ID: #${issue_number}
+- Título: ${issue_title}
+
+### 🌿 Branch criada
+- ${branch}
+
+### 🧠 Decisões técnicas
+- Ver: .codex-flow/runs/${issue_number}-${run_id}/manager.json
+
+### 🗂️ Arquivos alterados
+${files:-- (nenhum)}
+
+### 💬 Commits
+${commits:-- (nenhum)}
+
+### 🔀 Pull Request
+- PR: #${pr_number}
+- Base: ${base}
+${pr_url:+- URL: ${pr_url}}
+
+### ⏭️ Próximo passo
+- Execução de testes automatizados
+"
+
+  project_item_set_status "$project_owner" "$project_number" "$project_id" "$item_id" "$status_field_id" "$em_teste_id"
+}
+
+cmd_run() {
+  require_cmd gh
+  require_cmd git
+  ensure_gh_auth
+  load_env
+
+  local repo owner number
+  repo="$(repo_name_with_owner)"
+  [[ -n "$repo" ]] || die "set CODEX_FLOW_REPO (e.g. owner/repo) or run inside a checked-out GitHub repo"
+
+  owner="$(project_owner_login)"
+  number="$(project_number)"
+  [[ -n "$owner" ]] || die "set CODEX_FLOW_PROJECT_OWNER"
+  [[ -n "$number" ]] || die "set CODEX_FLOW_PROJECT_NUMBER"
+
+  local project_id
+  project_id="$(gh project view "$number" --owner "$owner" --format json --jq '.id')"
+  [[ -n "$project_id" ]] || die "could not resolve project id"
+
+  local field_json field_id
+  field_json="$(project_status_field_json "$owner" "$number" "$(status_field_name)")"
+  field_id="$(printf '%s' "$field_json" | python3 - <<'PY'
+import json, sys
+print(json.load(sys.stdin).get('field_id',''))
+PY
+)"
+  [[ -n "$field_id" ]] || die "could not resolve status field id (field name: $(status_field_name))"
+
+  local pronto em_execucao em_teste erro
+  pronto="$(printf '%s' "$field_json" | python3 - <<'PY'
+import json, sys
+d=json.load(sys.stdin)
+opts={o.get('name'):o.get('id') for o in d.get('options',[]) if isinstance(o,dict)}
+print(opts.get('Pronto',''))
+PY
+)"
+  em_execucao="$(printf '%s' "$field_json" | python3 - <<'PY'
+import json, sys
+d=json.load(sys.stdin)
+opts={o.get('name'):o.get('id') for o in d.get('options',[]) if isinstance(o,dict)}
+print(opts.get('Em execução',''))
+PY
+)"
+  em_teste="$(printf '%s' "$field_json" | python3 - <<'PY'
+import json, sys
+d=json.load(sys.stdin)
+opts={o.get('name'):o.get('id') for o in d.get('options',[]) if isinstance(o,dict)}
+print(opts.get('Em teste',''))
+PY
+)"
+  erro="$(printf '%s' "$field_json" | python3 - <<'PY'
+import json, sys
+d=json.load(sys.stdin)
+opts={o.get('name'):o.get('id') for o in d.get('options',[]) if isinstance(o,dict)}
+print(opts.get('Erro',''))
+PY
+)"
+
+  [[ -n "$pronto" && -n "$em_execucao" && -n "$em_teste" && -n "$erro" ]] || die "missing required status options in project Status field"
+
+  local items
+  items="$(project_ready_items_tsv "$owner" "$number" "$(status_field_name)" "Pronto")"
+  if [[ -z "$items" ]]; then
+    log "no issues in Pronto"
+    return 0
+  fi
+
+  while IFS=$'	' read -r item_id issue_number _title _url; do
+    [[ -n "$item_id" && -n "$issue_number" ]] || continue
+    run_one_issue "$repo" "$owner" "$number" "$project_id" "$field_id" "$pronto" "$em_execucao" "$em_teste" "$erro" "$item_id" "$issue_number"
+  done <<<"$items"
+}
+
+cmd_merge() {
+  require_cmd gh
+  require_cmd git
+  ensure_gh_auth
+  load_env
+
+  local repo owner number
+  repo="$(repo_name_with_owner)"
+  [[ -n "$repo" ]] || die "set CODEX_FLOW_REPO (e.g. owner/repo)"
+
+  owner="$(project_owner_login)"
+  number="$(project_number)"
+  [[ -n "$owner" ]] || die "set CODEX_FLOW_PROJECT_OWNER"
+  [[ -n "$number" ]] || die "set CODEX_FLOW_PROJECT_NUMBER"
+
+  local project_id
+  project_id="$(gh project view "$number" --owner "$owner" --format json --jq '.id')"
+  [[ -n "$project_id" ]] || die "could not resolve project id"
+
+  local field_json field_id pronto finalizado
+  field_json="$(project_status_field_json "$owner" "$number" "$(status_field_name)")"
+  field_id="$(printf '%s' "$field_json" | python3 - <<'PY'
+import json, sys
+print(json.load(sys.stdin).get('field_id',''))
+PY
+)"
+
+  pronto="$(printf '%s' "$field_json" | python3 - <<'PY'
+import json, sys
+d=json.load(sys.stdin)
+opts={o.get('name'):o.get('id') for o in d.get('options',[]) if isinstance(o,dict)}
+print(opts.get('Pronto',''))
+PY
+)"
+  finalizado="$(printf '%s' "$field_json" | python3 - <<'PY'
+import json, sys
+d=json.load(sys.stdin)
+opts={o.get('name'):o.get('id') for o in d.get('options',[]) if isinstance(o,dict)}
+print(opts.get('Finalizado',''))
+PY
+)"
+  [[ -n "$pronto" && -n "$finalizado" ]] || die "missing required status options in project"
+
+  local base
+  base="$(base_branch)"
+
+  local items
+  items="$(project_ready_items_tsv "$owner" "$number" "$(status_field_name)" "Pronto")"
+  if [[ -z "$items" ]]; then
+    log "no issues in Pronto"
+    return 0
+  fi
+
+  while IFS=$'	' read -r item_id issue_number issue_title _url; do
+    [[ -n "$item_id" && -n "$issue_number" ]] || continue
+
+    local pr_number review
+    pr_number="$(gh pr list -R "$repo" --state open --base "$base" --search "linked:issue:$issue_number" --json number -q '.[0].number' 2>/dev/null || true)"
+    [[ -n "$pr_number" ]] || continue
+
+    review="$(gh pr view "$pr_number" -R "$repo" --json reviewDecision -q .reviewDecision 2>/dev/null || true)"
+    [[ "$review" == "APPROVED" ]] || continue
+
+    issue_comment "$repo" "$issue_number" "## ✅ Merge iniciado (codex-flow)
+
+- PR: #${pr_number}
+- Base: ${base}
+"
+
+    if [[ -n "${CODEX_FLOW_DRY_RUN:-}" ]]; then
+      log "DRY_RUN: gh pr merge $pr_number --merge --delete-branch"
+    else
+      gh pr merge "$pr_number" -R "$repo" --merge --delete-branch >/dev/null
+    fi
+
+    project_item_set_status "$owner" "$number" "$project_id" "$item_id" "$field_id" "$finalizado"
+
+    if [[ -n "${CODEX_FLOW_DRY_RUN:-}" ]]; then
+      log "DRY_RUN: gh issue close #$issue_number"
+    else
+      gh issue close "$issue_number" -R "$repo" >/dev/null
+    fi
+
+    issue_comment "$repo" "$issue_number" "## ✅ Finalizado
+
+- PR mergeado: #${pr_number}
+- Status: Finalizado
+"
+  done <<<"$items"
+}
+
+cmd_release() {
+  require_cmd git
+  load_env
+  ensure_git_repo
+  ensure_clean_worktree
+
+  local develop main
+  develop="$(base_branch)"
+  main="$(main_branch)"
+
+  git fetch origin "$develop" "$main" >/dev/null 2>&1 || true
+  git checkout "$main" >/dev/null 2>&1
+  git pull --ff-only origin "$main" >/dev/null 2>&1 || true
+
+  if [[ -n "${CODEX_FLOW_DRY_RUN:-}" ]]; then
+    log "DRY_RUN: git merge --no-ff origin/$develop"
+  else
+    git merge --no-ff "origin/$develop" -m "chore(release): merge $develop into $main" >/dev/null
+  fi
+
+  local tag_prefix tag
+  tag_prefix="${CODEX_FLOW_TAG_PREFIX:-release-}"
+  tag="${tag_prefix}$(date -u +%Y%m%dT%H%M%SZ)"
+
+  if [[ -n "${CODEX_FLOW_DRY_RUN:-}" ]]; then
+    log "DRY_RUN: git tag -a $tag"
+    log "DRY_RUN: git push origin $main --tags"
+  else
+    git tag -a "$tag" -m "Automated release: $tag" >/dev/null
+    git push origin "$main" --tags >/dev/null
+  fi
+
+  log "release complete: $tag"
+}
+
+cmd_doctor() {
+  load_env
+  require_cmd gh
+  require_cmd git
+
+  log "repo: $(repo_name_with_owner || true)"
+  log "project owner: $(project_owner_login || true)"
+  log "project number: $(project_number || true)"
+  log "status field: $(status_field_name)"
+  log "base: $(base_branch)"
+  log "main: $(main_branch)"
+
+  gh auth status >/dev/null 2>&1 && log "gh: authenticated" || log "gh: NOT authenticated"
+  command -v codex >/dev/null 2>&1 && log "codex: installed" || log "codex: NOT installed"
+}
+
+usage() {
+  cat <<'EOF'
+Usage:
+  ./codex-flow run
+  ./codex-flow merge
+  ./codex-flow release
+  ./codex-flow doctor
+
+Config:
+  Copy .codex-flow/config.example.env -> .codex-flow/config.env
+EOF
+}
+
+main() {
+  local cmd="${1:-}"
+  case "$cmd" in
+    run) shift; cmd_run "$@";;
+    merge) shift; cmd_merge "$@";;
+    release) shift; cmd_release "$@";;
+    doctor) shift; cmd_doctor "$@";;
+    -h|--help|help|"") usage;;
+    *) die "unknown command: $cmd";;
+  esac
+}
+
+main "$@"

@@ -1,0 +1,160 @@
+name: codex-flow-ci
+
+on:
+  pull_request:
+    branches:
+      - develop
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: write
+  repository-projects: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Detect stack
+        id: stack
+        shell: bash
+        run: |
+          if [[ -f package.json ]]; then
+            echo "stack=node" >> "$GITHUB_OUTPUT"
+          elif [[ -f pyproject.toml || -f requirements.txt ]]; then
+            echo "stack=python" >> "$GITHUB_OUTPUT"
+          else
+            echo "stack=none" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Node
+        if: steps.stack.outputs.stack == 'node'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Enable Corepack
+        if: steps.stack.outputs.stack == 'node'
+        run: |
+          corepack enable
+          pnpm --version
+
+      - name: Install (Node)
+        if: steps.stack.outputs.stack == 'node'
+        shell: bash
+        run: |
+          pnpm install --frozen-lockfile
+
+      - name: Build (Node)
+        if: steps.stack.outputs.stack == 'node'
+        run: pnpm run build
+
+      - name: Test (Node)
+        if: steps.stack.outputs.stack == 'node'
+        run: pnpm -r --if-present test
+
+      - name: Setup Python
+        if: steps.stack.outputs.stack == 'python'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install (Python)
+        if: steps.stack.outputs.stack == 'python'
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          if [[ -f requirements.txt ]]; then
+            pip install -r requirements.txt
+          else
+            pip install pytest
+          fi
+
+      - name: Test (Python)
+        if: steps.stack.outputs.stack == 'python'
+        run: python -m pytest -q
+
+  move-issue:
+    runs-on: ubuntu-latest
+    needs:
+      - test
+    if: always()
+    env:
+      GH_TOKEN: ${{ secrets.CODEX_FLOW_GH_TOKEN || github.token }}
+      CODEX_FLOW_PROJECT_OWNER: ${{ vars.CODEX_FLOW_PROJECT_OWNER }}
+      CODEX_FLOW_PROJECT_NUMBER: ${{ vars.CODEX_FLOW_PROJECT_NUMBER }}
+      CODEX_FLOW_STATUS_FIELD_NAME: ${{ vars.CODEX_FLOW_STATUS_FIELD_NAME }}
+    steps:
+      - name: Extract issue number
+        id: issue
+        shell: bash
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          body="$PR_BODY"
+          if [[ "$body" =~ \#([0-9]+) ]]; then
+            echo "number=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+          else
+            echo "number=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Comment + move
+        if: steps.issue.outputs.number != ''
+        shell: bash
+        env:
+          REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ steps.issue.outputs.number }}
+          RESULT: ${{ needs.test.result }}
+        run: |
+          set -euo pipefail
+
+          status_field_name="${CODEX_FLOW_STATUS_FIELD_NAME:-Status}"
+
+          if [[ -z "${CODEX_FLOW_PROJECT_OWNER:-}" || -z "${CODEX_FLOW_PROJECT_NUMBER:-}" ]]; then
+            gh issue comment "$ISSUE_NUMBER" -R "$REPO" -b $'## ⛔ CI\n\n- Não foi possível mover no Project (vars CODEX_FLOW_PROJECT_OWNER/CODEX_FLOW_PROJECT_NUMBER ausentes).'
+            exit 0
+          fi
+
+          if [[ "$RESULT" == "success" ]]; then
+            target_status="Verificar PR"
+            comment_title="## ✅ Testes automatizados (CI)"
+            comment_body=$'- Resultado: PASS\n- Próximo passo: QA humano em Verificar PR'
+          else
+            target_status="Erro"
+            comment_title="## ❌ Testes automatizados (CI)"
+            comment_body=$'- Resultado: FAIL\n\n## ⛔ COMENTÁRIO DE ERRO (PADRÃO FIXO)\n\n#### ❌ Motivo\n- Falha nos testes\n\n#### 🔍 Detalhes técnicos\n- Ver logs do workflow\n\n### ⏭️ Próximo passo\n- Correção necessária antes de nova tentativa'
+          fi
+
+          body="${comment_title}"$'\n\n'"${comment_body}"
+          gh issue comment "$ISSUE_NUMBER" -R "$REPO" -b "$body"
+
+          if ! gh project view "$CODEX_FLOW_PROJECT_NUMBER" --owner "$CODEX_FLOW_PROJECT_OWNER" --format json >/dev/null 2>&1; then
+            gh issue comment "$ISSUE_NUMBER" -R "$REPO" -b $'## ⛔ CI\n\n- Não foi possível mover no Project (token sem permissão project ou project inválido).'
+            exit 0
+          fi
+
+          project_id="$(gh project view "$CODEX_FLOW_PROJECT_NUMBER" --owner "$CODEX_FLOW_PROJECT_OWNER" --format json --jq .id)"
+
+          field_id="$(
+            gh project field-list "$CODEX_FLOW_PROJECT_NUMBER" --owner "$CODEX_FLOW_PROJECT_OWNER" --format json \
+              | python3 -c "import sys,json; name=sys.argv[1]; raw=json.load(sys.stdin); fields=(raw.get('fields') if isinstance(raw,dict) else raw) or []; f=next((x for x in fields if x.get('name')==name), None); print((f or {}).get('id',''))" "$status_field_name"
+          )"
+
+          option_id="$(
+            gh project field-list "$CODEX_FLOW_PROJECT_NUMBER" --owner "$CODEX_FLOW_PROJECT_OWNER" --format json \
+              | python3 -c "import sys,json; field_name=sys.argv[1]; target=sys.argv[2]; raw=json.load(sys.stdin); fields=(raw.get('fields') if isinstance(raw,dict) else raw) or []; f=next((x for x in fields if x.get('name')==field_name), None) or {}; opts=f.get('options') or f.get('singleSelectOptions') or []; m={o.get('name'):o.get('id') for o in opts if isinstance(o,dict)}; print(m.get(target,''))" "$status_field_name" "$target_status"
+          )"
+
+          item_id="$(
+            gh project item-list "$CODEX_FLOW_PROJECT_NUMBER" --owner "$CODEX_FLOW_PROJECT_OWNER" --format json --limit 200 \
+              | python3 -c "import sys,json; issue=int(sys.argv[1]); raw=json.load(sys.stdin); items=(raw.get('items') if isinstance(raw,dict) else raw) or []; print(next((it.get('id','') for it in items if isinstance(it,dict) and isinstance(it.get('content'),dict) and it['content'].get('number')==issue), ''))" "$ISSUE_NUMBER"
+          )"
+
+          if [[ -z "$project_id" || -z "$field_id" || -z "$option_id" || -z "$item_id" ]]; then
+            gh issue comment "$ISSUE_NUMBER" -R "$REPO" -b $'## ⛔ CI\n\n- Não foi possível resolver IDs do Project para mover o status.'
+            exit 0
+          fi
+
+          gh project item-edit --id "$item_id" --field-id "$field_id" --project-id "$project_id" --single-select-option-id "$option_id" >/dev/null
